@@ -129,7 +129,7 @@ const COLLECT = `(() => {
     const site = Object.values(BZVK.sites).find(s => location.hostname.endsWith(s.hostname));
     const cache = JSON.parse(localStorage.getItem(Object.keys(localStorage).find(k => k.startsWith('calories_extention_nutrition_cache')) || '{}') || '{}');
     const products = site.findProducts(document).filter(({ card }) => card.dataset.liveCheck).map(({ card, url }) => {
-        const verdict = ['green', 'red', 'yellow'].find(c => card.classList.contains('silpo-card-' + c)) || null;
+        const verdict = card.dataset.silpoVerdict || null;
         const entry = cache[url];
         const nutrition = entry && !entry.noData ? { protein: entry.protein, fat: entry.fat, carbs: entry.carbs, calories: entry.calories } : null;
         // The name from the product's own link, so it can't come from another element in the card

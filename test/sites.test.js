@@ -44,6 +44,25 @@ test('foodboom nutritionRendered tells a page with the characteristics from one 
     assert.equal(foodboom.nutritionRendered(parseFixture('foodboom/product-monster-rendered.html.gz')), true);
 });
 
+test('foodboom nutritionRendered: a product whose page data lists no characteristics has nothing to wait for', () => {
+    // The shape of the data on https://foodboom.ua/miks-kartoplyanich-chipsiv-2kg/ (2026-12-26)
+    const page = data => new JSDOM(`<h1>Чипси</h1><script type="application/json" id="__NUXT_DATA__">${data}</script>`).window.document;
+    const product = (...rest) => JSON.stringify([{ attrs: 1, attrs_primary: 4 }, ...rest]);
+
+    const none = page(product([2], { group: 5, attrs: 3 }, [], [], null));
+    assert.equal(foodboom.nutritionRendered(none), true);
+    assert.equal(foodboom.parseNutrition(none), null);
+
+    const waiting = {
+        'has characteristics': product([2], { group: 5, attrs: 3 }, [5], [], null),
+        'has key characteristics': product([2], { group: 5, attrs: 3 }, [], [5], null),
+        'characteristics unknown': product(null, null, null, [], null),
+        'no product in the data': '[{"data":1},{}]',
+        'broken data': '[{"attrs":',
+    };
+    for (const [name, data] of Object.entries(waiting)) assert.equal(foodboom.nutritionRendered(page(data)), false, name);
+});
+
 test('foodboom parseNutrition still reads nutrition written in the description', () => {
     const doc = new JSDOM('<div class="product_description_text">Харчова цінність: білки – 7,5 г, жири – 3 г, вуглеводи – 60 г, 310 ккал</div>').window.document;
     assert.deepEqual(foodboom.parseNutrition(doc), { protein: 7.5, fat: 3, carbs: 60, calories: 310 });
@@ -156,4 +175,28 @@ test('foodboom parseNutrition keeps the table calories when the macros come from
     </div>
     <div class="product_description_text">білки – 2 г, жири – 11 г, вуглеводи – 67 г</div>`).window.document;
     assert.deepEqual(foodboom.parseNutrition(doc), { protein: 2, fat: 11, carbs: 67, calories: 382 });
+});
+
+test('silpo: every listing card is identified by its photo and name, and a product page by the same key', () => {
+    const listing = parseFixture('silpo/listing-dairy.html.gz');
+    const products = silpo.findProductKeys(listing);
+    assert.equal(products.length, silpo.findProducts(listing).length);
+    assert.equal(new Set(products.map(({ key }) => key)).size, products.length);
+
+    const url = 'https://silpo.ua/product/maslo-solodkovershkove-bilo-ekstra-82-871874';
+    const page = new JSDOM(loadFixture('silpo/product-butter.html.gz'), { url }).window.document;
+    const own = silpo.pageProductKey(page);
+    assert.equal(own.url, url);
+    assert.ok(url.endsWith(products.find(({ key }) => key === own.key).url));
+});
+
+test('foodboom: cart items are found in the side panel, on the cart page and in the checkout summary', () => {
+    const panelItem = '<div class="cart-product"><a class="cart-product__title" href="/pekan/">Пекан</a></div>';
+    // As on /checkout/: two lines in one box, neither with a class
+    const line = (slug) => `<div><div class="checkout-product"></div><div class="checkout-product__title"><a href="/${slug}/">${slug}</a><div class="cart-product__attrs"></div></div></div>`;
+    const urls = (html) => foodboom.findCartItems(new JSDOM(html, { url: 'https://foodboom.ua/checkout/' }).window.document).map(({ url }) => url);
+    assert.deepEqual(urls(`<div class="cart-modal__list">${panelItem}</div>`), ['https://foodboom.ua/pekan/']);
+    assert.deepEqual(urls(`<main>${panelItem}</main>`), ['https://foodboom.ua/pekan/']);
+    assert.deepEqual(urls(`<div class="data-cart-items-box">${line('pekan')}${line('migdal')}</div>`),
+        ['https://foodboom.ua/pekan/', 'https://foodboom.ua/migdal/']);
 });

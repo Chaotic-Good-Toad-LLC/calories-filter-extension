@@ -65,24 +65,57 @@
 
     const PRODUCT_LINK = /^https:\/\/foodboom\.ua\/[^/]+\/$/;
 
-    function productUrl(card) {
-        const url = card.querySelector('a.card-title')?.href;
+    function linkedProduct(el, linkSelector) {
+        const url = el.querySelector(linkSelector)?.href;
         return url && PRODUCT_LINK.test(url) ? url : null;
     }
+
+    const productUrl = card => linkedProduct(card, 'a.card-title');
+    const cartProductUrl = item => linkedProduct(item, 'a.cart-product__title, .checkout-product__title > a');
 
     function findProducts(doc) {
         return productList(doc.querySelectorAll('.card.card--float'), productUrl);
     }
 
-    // The product page's script adds the characteristics after the page opens, so the HTML
-    // fetch() gets mostly has none; the Scan loads these pages in a frame and waits for this
+    // The products in the cart side panel (which stays in the page while closed), on the cart page
+    // and in the checkout page's order summary, whose lines have no class of their own
+    const CART_ITEMS = '.cart-product, .data-cart-items-box > div';
+
+    function findCartItems(doc) {
+        return productList(doc.querySelectorAll(CART_ITEMS), cartProductUrl);
+    }
+
+    // A few products have no characteristics at all, so their page never shows a table. The page's
+    // own data says so: a flat JSON array whose objects point to their values by index, with the
+    // product's `attrs` a list of groups, each with its own `attrs` list. False when the data isn't
+    // there or doesn't look like that: then the table may still be on its way.
+    function hasNoCharacteristics(doc) {
+        let data;
+        try {
+            data = JSON.parse(doc.querySelector('#__NUXT_DATA__')?.textContent || '[]');
+        } catch (e) {
+            return false;
+        }
+        if (!Array.isArray(data)) return false;
+        const isEmpty = list => Array.isArray(list) && list.length === 0;
+        const products = data.filter(item => item && Object.hasOwn(item, 'attrs') && Object.hasOwn(item, 'attrs_primary'));
+        return products.length > 0 && products.every(product => {
+            const groups = data[product.attrs];
+            return isEmpty(data[product.attrs_primary]) && Array.isArray(groups) &&
+                groups.every(group => isEmpty(data[data[group]?.attrs]));
+        });
+    }
+
+    // The product page's script can add the characteristics after the page opens, so the HTML
+    // fetch() gets may have none; the Scan loads these pages in a frame and waits for this
     function nutritionRendered(doc) {
-        return !!doc.querySelector(CHARACTERISTIC_ROWS);
+        return !!doc.querySelector(CHARACTERISTIC_ROWS) || hasNoCharacteristics(doc);
     }
 
     BZVK.sites.foodboom = {
         hostname: 'foodboom.ua',
         findProducts,
+        findCartItems,
         parseNutrition: parseFoodBoomNutrition,
         nutritionRendered
     };
