@@ -1,6 +1,7 @@
 # Changelog
 
-## Unreleased
+## 0.16
+- New name: "Фільтр БЖВ і калорій для Сільпо та foodboom"
 - Silpo: hidden products no longer leave empty gaps in the product grid
 - Silpo: a product checked right after the page opens keeps its colour
 - foodboom: products in the cart get their badge and colour as soon as the cart opens, and on the cart and checkout pages, by your saved filter; they are never hidden

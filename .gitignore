@@ -20,3 +20,6 @@ node_modules/
 
 # Live check reports (scripts/live-check.mjs)
 live-check-results/
+
+# Local notes. Files already tracked in docs/ stay tracked; add a new one with git add -f
+docs/

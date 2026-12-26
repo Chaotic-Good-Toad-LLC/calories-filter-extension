@@ -32,6 +32,7 @@
 - Filter products by protein, fat, carbs, and calories with configurable operators (>, >=, =, <=, <)
 - "Protein more than fat" filter 💪
 - Color-coded product cards (green = match, red = no match, yellow = no data)
+- Products in the cart are checked too, without a click (on Silpo, those the extension has seen on a Silpo page before)
 - Nutrition data cached in localStorage for 7 days
 - Dark and light theme support
 - Collapsible filter panel with persistent settings
