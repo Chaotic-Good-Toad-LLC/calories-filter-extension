@@ -65,6 +65,56 @@
         return [];
     }
 
+    // === CART ===
+    // A cart line doesn't link to its product, but shows the same photo and name as the product's card
+    // and page. Those identify the product, and its link is looked up among the ones seen earlier.
+    const PRODUCT_PHOTO = /\/products\/[^/]+\/[^/]+\/([0-9a-f-]{36})\./i;
+    const CART_LINE_SELECTOR = 'sf-shop-silpo-cart-product-card';
+
+    // "<photo id> <name>" of a product photo, or null for any other image, such as a promo label.
+    // Both parts, so products sharing a placeholder photo are not mixed up.
+    function photoKey(img, name = img.alt) {
+        const photo = (img.getAttribute('src') || '').match(PRODUCT_PHOTO);
+        name = name.replace(/\s+/g, ' ').trim();
+        return photo && name ? `${photo[1].toLowerCase()} ${name}` : null;
+    }
+
+    function firstPhotoKey(el) {
+        for (const img of el.querySelectorAll('img')) {
+            const key = photoKey(img);
+            if (key) return key;
+        }
+        return null;
+    }
+
+    // Every product card on the page as { key, url }
+    function findProductKeys(doc) {
+        return findProducts(doc)
+            .map(({ card, url }) => ({ key: firstPhotoKey(card), url }))
+            .filter(({ key }) => key);
+    }
+
+    // The product whose own page this is, as { key, url }, or null. Its gallery photos are named
+    // "<name> - 1", "<name> - 2"…; the first is the one on its card.
+    function pageProductKey(doc) {
+        const location = doc.location;
+        if (!location || !location.pathname.startsWith('/product/')) return null;
+        for (const img of doc.querySelectorAll('img[alt$=" - 1"]')) {
+            if (img.closest('article')) continue;
+            const key = photoKey(img, img.alt.replace(/ - 1$/, ''));
+            if (key) return { key, url: location.origin + location.pathname };
+        }
+        return null;
+    }
+
+    // linkFor(key) → the product's link, if it was seen. Lines without one are left out.
+    function findCartItems(doc, linkFor) {
+        return productList(doc.querySelectorAll(CART_LINE_SELECTOR), line => {
+            const key = firstPhotoKey(line);
+            return key && linkFor(key);
+        });
+    }
+
     // Calories after their label: "Енергетична цінність (кКал/кДЖ)62/260", or just "62/" (no kJ).
     // Without the label, any "N/" on the page would do, such as "24 * 1000 // in seconds" in a script.
     const CALORIES = /(?:Енергетична цінність|Калорійність|ккал)[^\d]{0,40}(\d+(?:[.,]\d+)?)\s*\/\s*(\d+(?:[.,]\d+)?)?/i;
@@ -146,6 +196,9 @@
     BZVK.sites.silpo = {
         hostname: 'silpo.ua',
         findProducts,
+        findProductKeys,
+        pageProductKey,
+        findCartItems,
         parseNutrition
     };
 

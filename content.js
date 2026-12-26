@@ -12,10 +12,14 @@
         carbsOperator: '<=',
         caloriesOperator: '<=',
         // v9: any value can be null (unknown), so partial tables are kept; pages without nutrition
-        // are stored as { noData: true }. Caches under other keys with this prefix are removed on load.
-        cacheKeyPrefix: 'calories_extention_nutrition_cache',
+        // are stored as { noData: true }. Caches under other keys with these prefixes are removed on load
+        // (the earliest versions stored theirs under silpo_nutrition_cache_*).
+        cacheKeyPrefixes: ['calories_extention_nutrition_cache', 'silpo_nutrition_cache'],
         cacheKey: 'calories_extention_nutrition_cache_v9',
         cacheExpiry: 604800000, // 7 days
+        // Product links seen on a store whose cart doesn't link to its products (silpo)
+        productLinksKey: 'calories_extention_product_links',
+        maxProductLinks: 2000,
         noDataCacheExpiry: 86400000, // 1 day: the store may add the nutrition table later
         maxFailedInARow: 5, // stop the Scan after this many products in a row fail to load
         hideWithoutNutritionKey: 'calories_extention_hide_without_nutrition',
@@ -71,7 +75,7 @@
         removeOldCaches() {
             const keys = [];
             for (let i = 0; i < localStorage.length; i++) keys.push(localStorage.key(i));
-            keys.filter(key => key.startsWith(CONFIG.cacheKeyPrefix) && key !== CONFIG.cacheKey)
+            keys.filter(key => CONFIG.cacheKeyPrefixes.some(prefix => key.startsWith(prefix)) && key !== CONFIG.cacheKey)
                 .forEach(key => localStorage.removeItem(key));
         }
 
@@ -103,10 +107,66 @@
 
     const cache = new NutritionCache();
 
+    // === PRODUCT LINKS ===
+    // Links of products seen on this store, by the adapter's product key: { key: url }, last seen at the end
+    class ProductLinks {
+        constructor() {
+            this.stored = null;
+            this.data = {};
+        }
+
+        // Reads what is stored now, as another tab may have added links
+        sync() {
+            try {
+                const stored = localStorage.getItem(CONFIG.productLinksKey);
+                if (stored === this.stored) return;
+                this.data = JSON.parse(stored) || {};
+                this.stored = stored;
+            } catch (e) {
+                this.data = {};
+            }
+        }
+
+        get(key) {
+            return this.data[key] ?? null;
+        }
+
+        // products: [{ key, url }], moved to the end as the last seen; saves only if that changed anything
+        add(products) {
+            this.sync();
+            // One place per key, so an unchanged page gives the same order every time
+            for (const [key, url] of new Map(products.map(({ key, url }) => [key, url]))) {
+                delete this.data[key];
+                this.data[key] = url;
+            }
+            this.data = Object.fromEntries(Object.entries(this.data).slice(-CONFIG.maxProductLinks));
+            try {
+                const stored = JSON.stringify(this.data);
+                if (stored === this.stored) return;
+                localStorage.setItem(CONFIG.productLinksKey, stored);
+                this.stored = stored;
+            } catch (e) {
+                console.error('Failed to save product links:', e);
+            }
+        }
+    }
+
+    const productLinks = new ProductLinks();
+
     let filterCancelled = false;
     let activeLoader = null; // the running Scan's page loader, so "Зупинити" can cut a request short
 
     // === NUTRITION FETCHING ===
+    // A store whose page script adds the nutrition has its pages loaded in a frame instead
+    function createLoader() {
+        return BZVK.pageLoader.createPageLoader({
+            fetch: currentSite.nutritionRendered
+                ? BZVK.frameFetch.createFrameFetch({ document, isReady: currentSite.nutritionRendered })
+                : (url, init) => fetch(url, init),
+            sleep: ms => new Promise(resolve => setTimeout(resolve, ms))
+        });
+    }
+
     // → { status: 'ok', nutrition } (nutrition null when the page has none),
     //   or { status: 'failed' | 'blocked' | 'cancelled' } from the page loader
     async function fetchNutritionInfo(url, loader) {
@@ -133,8 +193,30 @@
         };
     }
 
+    // The filter values from the last Apply on any page, or the defaults; null is a field left empty
+    function savedFilterValues() {
+        let saved = null;
+        try {
+            saved = JSON.parse(localStorage.getItem(CONFIG.filterValuesKey));
+        } catch (e) {
+            console.error('Failed to load saved filter values:', e);
+        }
+        const number = (key, fallback) => saved && key in saved ? saved[key] : fallback;
+        return {
+            proteinOp: saved?.proteinOp || CONFIG.proteinOperator,
+            proteinVal: number('proteinVal', CONFIG.minProtein),
+            fatOp: saved?.fatOp || CONFIG.fatOperator,
+            fatVal: number('fatVal', CONFIG.maxFat),
+            carbsOp: saved?.carbsOp || CONFIG.carbsOperator,
+            carbsVal: number('carbsVal', CONFIG.maxCarbs),
+            caloriesOp: saved?.caloriesOp || CONFIG.caloriesOperator,
+            caloriesVal: number('caloriesVal', CONFIG.maxCalories)
+        };
+    }
+
+    // Before any Apply on this page (cart items are checked without one), the saved values
     function currentCriteria() {
-        return { ...appliedCriteria, ...readCheckboxFlags() };
+        return { ...(appliedCriteria ?? savedFilterValues()), ...readCheckboxFlags() };
     }
 
     function saveCheckboxFlags() {
@@ -159,24 +241,39 @@
         return div;
     }
 
-    // Every card a Scan has marked → its Nutrition (null for no data), so checkbox changes can re-evaluate it
+    // Every card a Scan has marked → its Nutrition (null for no data), so checkbox changes can re-evaluate it.
+    // Cart items are in it too, and also in cartCards.
     const scannedCards = new Map();
+    const cartCards = new WeakSet();
 
-    // Removes a card's badge, colour and hiding
+    // The card's grid cell: its outermost wrapper holding nothing else. silpo wraps each card in
+    // several elements and lays out the outermost, so hiding the card itself would leave a gap.
+    function gridCell(card) {
+        let cell = card;
+        while (cell.parentElement && cell.parentElement !== document.body && cell.parentElement.childElementCount === 1) {
+            cell = cell.parentElement;
+        }
+        return cell;
+    }
+
+    // Colour and hiding are data attributes, not classes: silpo's page script rewrites a card's
+    // class attribute after the page opens, which would drop a class added to it
     function unmarkCard(card) {
         card.querySelector('.silpo-nutrition-info')?.remove();
-        card.classList.remove('silpo-card-green', 'silpo-card-red', 'silpo-card-yellow', 'silpo-hidden');
+        delete card.dataset.silpoVerdict;
+        delete gridCell(card).dataset.silpoHidden;
     }
 
     // Draws a card's badge, colour and visibility from its Nutrition and the result of evaluate()
+    // A cart item is never hidden: it is already bought, hiding it would only lose it
     function markCard(card, nutrition, result) {
         unmarkCard(card);
-        card.classList.toggle('silpo-hidden', result.hidden);
+        if (result.hidden && !cartCards.has(card)) gridCell(card).dataset.silpoHidden = '';
 
         const infoDiv = document.createElement('div');
 
         if (result.verdict === 'noData') {
-            card.classList.add('silpo-card-yellow');
+            card.dataset.silpoVerdict = 'yellow';
             infoDiv.className = 'silpo-nutrition-info silpo-badge-yellow';
             infoDiv.textContent = '⚠️ Немає даних про БЖВ';
             card.appendChild(infoDiv);
@@ -185,7 +282,7 @@
 
         const { protein, fat, carbs, calories } = nutrition;
         const colour = result.verdict === 'match' ? 'green' : 'red';
-        card.classList.add(`silpo-card-${colour}`);
+        card.dataset.silpoVerdict = colour;
         infoDiv.className = `silpo-nutrition-info silpo-badge-${colour}`;
 
         infoDiv.appendChild(createNutritionLabel('Б:', protein, 'г'));
@@ -238,13 +335,7 @@
         statusEl.textContent = `🔍 Знайдено ${products.length} товарів. Починаю перевірку...`;
 
         filterCancelled = false;
-        // A store whose page script adds the nutrition has its pages loaded in a frame instead
-        const loader = BZVK.pageLoader.createPageLoader({
-            fetch: currentSite.nutritionRendered
-                ? BZVK.frameFetch.createFrameFetch({ document, isReady: currentSite.nutritionRendered })
-                : (url, init) => fetch(url, init),
-            sleep: ms => new Promise(resolve => setTimeout(resolve, ms))
-        });
+        const loader = createLoader();
         activeLoader = loader;
         const checked = [];
         let failed = 0;
@@ -330,8 +421,112 @@
     }
 
     function applyVisibility() {
-        if (appliedCriteria) refreshScannedCards();
+        refreshScannedCards();
         saveCheckboxFlags();
+    }
+
+    // === CART ===
+    // Cart items are marked as soon as the cart holds them, without a click: by the applied Criteria,
+    // or the saved ones before any Apply on this page.
+    const cartUrls = new WeakMap(); // cart item → the product it was marked for
+    const failedCartUrls = new Set(); // not tried again on this page, so a failing product can't loop
+    let cartLoader = null;
+    let cartChecking = false;
+    let cartBlocked = false; // the store stopped a request: no more cart checks on this page
+    let cartPaused = false; // after "Очистити результати", until the next Apply
+
+    function findCartItems() {
+        return currentSite.findCartItems(document, key => productLinks.get(key));
+    }
+
+    // The site can reuse a marked item for another product, whose link may not be known
+    function unmarkStaleCartItems() {
+        const urls = new Map(findCartItems().map(({ card, url }) => [card, url]));
+        for (const card of [...scannedCards.keys()]) {
+            if (!cartCards.has(card) || !card.isConnected || urls.get(card) === cartUrls.get(card)) continue;
+            unmarkCard(card);
+            scannedCards.delete(card);
+            cartUrls.delete(card);
+        }
+    }
+
+    function pendingCartItems() {
+        return findCartItems()
+            .map(({ card, url }) => ({ card, url }))
+            // An item cleared since it was marked has no Verdict on it
+            .filter(({ card, url }) => (cartUrls.get(card) !== url || !card.dataset.silpoVerdict) && !failedCartUrls.has(url));
+    }
+
+    async function checkCart() {
+        if (!currentSite.findCartItems || cartChecking || cartBlocked || cartPaused) return;
+        cartChecking = true;
+        try {
+            // Items added while checking are picked up by the next pass; a few passes at most,
+            // in case the site keeps re-rendering the cart
+            for (let pass = 0; pass < 3; pass++) {
+                unmarkStaleCartItems();
+                const pending = pendingCartItems();
+                if (pending.length === 0) return;
+                cartLoader ??= createLoader();
+                for (const { card, url } of pending) {
+                    card.classList.add('silpo-checking');
+                    const result = await fetchNutritionInfo(url, cartLoader);
+                    card.classList.remove('silpo-checking');
+                    if (result.status === 'blocked') {
+                        cartBlocked = true;
+                        return;
+                    }
+                    if (result.status !== 'ok') {
+                        failedCartUrls.add(url);
+                        continue;
+                    }
+                    // Cleared while loading, or the site re-rendered the item for another product
+                    if (cartPaused) return;
+                    if (!card.isConnected || findCartItems().every(item => item.card !== card || item.url !== url)) continue;
+                    cartCards.add(card);
+                    cartUrls.set(card, url);
+                    scannedCards.set(card, result.nutrition);
+                    markCard(card, result.nutrition, evaluate(result.nutrition, currentCriteria()));
+                }
+            }
+        } finally {
+            cartChecking = false;
+        }
+    }
+
+    // On a store whose cart doesn't link to its products, remembers the links of the products the page
+    // shows, for when they are in the cart
+    function rememberProductLinks() {
+        if (!currentSite.findProductKeys) return;
+        productLinks.sync();
+        const products = currentSite.findProductKeys(document);
+        const current = currentSite.pageProductKey(document);
+        // Going from one product page to another, the address changes before the photo does, so a photo
+        // whose link is known is not given another one here; only a card, which holds both, can do that
+        if (current && [null, current.url].includes(productLinks.get(current.key))) products.push(current);
+        // Those in the cart count as seen too, so that browsing doesn't push them out
+        currentSite.findCartItems(document, key => {
+            const url = productLinks.get(key);
+            if (url) products.push({ key, url });
+            return url;
+        });
+        productLinks.add(products);
+    }
+
+    // The cart is filled and re-rendered by the page script, so check it after the page changes
+    function watchCart() {
+        if (!currentSite.findCartItems) return;
+        const update = () => {
+            rememberProductLinks();
+            unmarkStaleCartItems(); // also when checkCart is not checking any more
+            checkCart();
+        };
+        let timer = null;
+        new MutationObserver(() => {
+            clearTimeout(timer);
+            timer = setTimeout(update, 300);
+        }).observe(document.body, { childList: true, subtree: true });
+        update();
     }
 
     // === UI PANEL ===
@@ -342,27 +537,13 @@
         const onlyProteinMoreThanFat = localStorage.getItem(CONFIG.onlyProteinMoreThanFatKey) === 'true';
         const isMinimized = localStorage.getItem(CONFIG.panelMinimizedKey) !== 'false'; // default minimized
 
-        // Load saved filter values
-        let savedValues = null;
-        try {
-            const saved = localStorage.getItem(CONFIG.filterValuesKey);
-            if (saved) {
-                savedValues = JSON.parse(saved);
-            }
-        } catch (e) {
-            console.error('Failed to load saved filter values:', e);
-        }
-
-        // Use saved values or defaults from CONFIG; a saved null is a field left empty
-        const savedNumber = (key, fallback) => savedValues && key in savedValues ? savedValues[key] ?? '' : fallback;
-        const proteinOp = savedValues?.proteinOp || CONFIG.proteinOperator;
-        const proteinVal = savedNumber('proteinVal', CONFIG.minProtein);
-        const fatOp = savedValues?.fatOp || CONFIG.fatOperator;
-        const fatVal = savedNumber('fatVal', CONFIG.maxFat);
-        const carbsOp = savedValues?.carbsOp || CONFIG.carbsOperator;
-        const carbsVal = savedNumber('carbsVal', CONFIG.maxCarbs);
-        const caloriesOp = savedValues?.caloriesOp || CONFIG.caloriesOperator;
-        const caloriesVal = savedNumber('caloriesVal', CONFIG.maxCalories);
+        // Saved filter values or defaults from CONFIG; a saved null is a field left empty
+        const saved = savedFilterValues();
+        const { proteinOp, fatOp, carbsOp, caloriesOp } = saved;
+        const proteinVal = saved.proteinVal ?? '';
+        const fatVal = saved.fatVal ?? '';
+        const carbsVal = saved.carbsVal ?? '';
+        const caloriesVal = saved.caloriesVal ?? '';
 
         // Theme: load saved state
         const savedTheme = localStorage.getItem(CONFIG.themeKey); // 'light' or null (dark)
@@ -550,6 +731,8 @@
             appliedCriteria = filterValues;
             // Cards from an earlier Scan follow the new Criteria straight away, not only once reached
             refreshScannedCards();
+            cartPaused = false;
+            checkCart();
             try {
                 localStorage.setItem(CONFIG.filterValuesKey, JSON.stringify(filterValues));
             } catch (e) {
@@ -584,7 +767,10 @@
             scannedCards.forEach((nutrition, card) => unmarkCard(card));
             scannedCards.clear();
             // Also cards dropped from the map, e.g. ones the site detached and attached again
-            document.querySelectorAll('.silpo-card-green, .silpo-card-red, .silpo-card-yellow, .silpo-hidden').forEach(unmarkCard);
+            document.querySelectorAll('[data-silpo-verdict]').forEach(unmarkCard);
+            document.querySelectorAll('[data-silpo-hidden]').forEach(cell => delete cell.dataset.silpoHidden);
+            // Cart items too, and they stay unmarked until the next Apply
+            cartPaused = true;
             statusEl.textContent = '♻️ Результати очищено';
         });
 
@@ -602,6 +788,7 @@
     if (currentSite) {
         setTimeout(() => {
             createFilterPanel();
+            watchCart();
         }, 1000);
     } else {
         console.log('БЖВК Filter: Unsupported site');
