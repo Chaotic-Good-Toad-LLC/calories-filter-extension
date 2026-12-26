@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { createPageLoader } = require('../src/page-loader.js');
+const { createPageLoader, createStoreLimits } = require('../src/page-loader.js');
 
 // A loader whose fetch answers from `responses` in order (a Response, an Error to throw, or a
 // function of the request), and whose sleep returns at once but records how long it was asked for.
@@ -105,4 +105,56 @@ test('cancel aborts the request in flight', async () => {
     loader.cancel();
     assert.deepEqual(await loading, { status: 'cancelled' });
     assert.equal(aborted, true);
+});
+
+// Two loaders sharing limits, as the Scan and the cart do; answer(url) gives each response
+function sharedLoaders(answer) {
+    const requests = [];
+    const waits = [];
+    let running = 0;
+    const limits = createStoreLimits();
+    const create = () => createPageLoader({
+        limits,
+        sleep: async (ms) => { waits.push(ms); },
+        fetch: async (url) => {
+            assert.equal(++running, 1, 'one request at a time');
+            requests.push(url);
+            await new Promise(resolve => setTimeout(resolve, 5));
+            running--;
+            return answer(url);
+        },
+    });
+    return { scan: create(), cart: create(), limits, requests, waits };
+}
+
+test('loaders sharing limits take turns and slow down together', async () => {
+    let throttled = false;
+    const { scan, cart, requests, waits } = sharedLoaders(url => {
+        if (url !== 'a' || throttled) return page();
+        throttled = true;
+        return status(429);
+    });
+    await Promise.all([scan.load('a'), cart.load('b'), scan.load('c')]);
+    assert.deepEqual(requests, ['a', 'a', 'b', 'c']);
+    assert.deepEqual(waits, [1000, 200, 200, 200]);
+});
+
+test('a bot check stops every loader sharing limits, until allow()', async () => {
+    const { scan, cart, limits, requests } = sharedLoaders(url => url === 'a' ? status(403) : page());
+    const results = await Promise.all([scan.load('a'), cart.load('b')]);
+    assert.deepEqual(results.map(r => r.status), ['blocked', 'blocked']);
+    assert.deepEqual(requests, ['a']);
+    limits.allow();
+    assert.equal((await cart.load('b')).status, 'ok');
+});
+
+test('a load cancelled while waiting for its turn ends at once, and the line moves on', async () => {
+    const { scan, cart, requests } = sharedLoaders(() => page());
+    const first = cart.load('a');
+    const cancelled = scan.load('b');
+    const last = cart.load('c');
+    scan.cancel();
+    assert.equal((await cancelled).status, 'cancelled');
+    assert.deepEqual((await Promise.all([first, last])).map(r => r.status), ['ok', 'ok']);
+    assert.deepEqual(requests, ['a', 'c']);
 });

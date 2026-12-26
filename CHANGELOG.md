@@ -7,6 +7,9 @@
 - Silpo: products in the cart get their badge and colour too, if the extension has seen the product on a silpo page before (the cart itself doesn't link to its products)
 - foodboom: a product whose page has no characteristics is marked "Немає даних про БЖВ" at once, instead of being retried and counted as "не вдалося"
 - foodboom: the nutrition badge on a product card has its padding back and lines up with the rest of the card
+- "Застосувати фільтр" on a page with only cart products, such as foodboom's checkout, reports how many of them match
+- Products a store adds or replaces next to hidden ones no longer stay hidden
+- If a store limits requests, both the filter check and the cart check stop
 - Saved data left on silpo.ua by the earliest versions of the extension is removed
 - Firefox: requires Firefox 140 or later (the version that supports the data-collection declaration)
 

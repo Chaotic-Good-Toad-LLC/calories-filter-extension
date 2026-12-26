@@ -158,8 +158,10 @@
 
     // === NUTRITION FETCHING ===
     // A store whose page script adds the nutrition has its pages loaded in a frame instead
+    const storeLimits = BZVK.pageLoader.createStoreLimits(); // shared by the Scan and the cart
     function createLoader() {
         return BZVK.pageLoader.createPageLoader({
+            limits: storeLimits,
             fetch: currentSite.nutritionRendered
                 ? BZVK.frameFetch.createFrameFetch({ document, isReady: currentSite.nutritionRendered })
                 : (url, init) => fetch(url, init),
@@ -256,19 +258,45 @@
         return cell;
     }
 
+    const hiddenCells = new Map(); // hidden card → the cell hidden for it
+
+    function hideCard(card) {
+        const cell = gridCell(card);
+        cell.dataset.silpoHidden = '';
+        hiddenCells.set(card, cell);
+    }
+
+    function showCard(card) {
+        const cell = hiddenCells.get(card);
+        if (cell) delete cell.dataset.silpoHidden;
+        hiddenCells.delete(card);
+    }
+
+    // The site can add products next to a hidden card, or put another card in its cell. Those were not
+    // checked, so they must not stay hidden with it.
+    function fixHiddenCells() {
+        const moved = [...hiddenCells].filter(([card, cell]) => !card.isConnected || gridCell(card) !== cell);
+        for (const [card] of moved) showCard(card);
+        for (const [card] of moved) {
+            if (card.isConnected) hideCard(card);
+        }
+        // Cells still hidden for a card, in case a card that left shared one of them
+        for (const cell of hiddenCells.values()) cell.dataset.silpoHidden = '';
+    }
+
     // Colour and hiding are data attributes, not classes: silpo's page script rewrites a card's
     // class attribute after the page opens, which would drop a class added to it
     function unmarkCard(card) {
         card.querySelector('.silpo-nutrition-info')?.remove();
         delete card.dataset.silpoVerdict;
-        delete gridCell(card).dataset.silpoHidden;
+        showCard(card);
     }
 
     // Draws a card's badge, colour and visibility from its Nutrition and the result of evaluate()
-    // A cart item is never hidden: it is already bought, hiding it would only lose it
+    // A cart item is never hidden: it is what the user is about to buy, hiding it would only lose it
     function markCard(card, nutrition, result) {
         unmarkCard(card);
-        if (result.hidden && !cartCards.has(card)) gridCell(card).dataset.silpoHidden = '';
+        if (result.hidden && !cartCards.has(card)) hideCard(card);
 
         const infoDiv = document.createElement('div');
 
@@ -327,6 +355,10 @@
     async function filterProducts(statusEl) {
         const products = currentSite.findProducts(document);
 
+        if (products.length === 0 && findCartItems().length > 0) {
+            await reportCart(statusEl);
+            return;
+        }
         if (products.length === 0) {
             statusEl.textContent = '❌ Не знайдено товарів на цій сторінці';
             return;
@@ -334,7 +366,6 @@
 
         statusEl.textContent = `🔍 Знайдено ${products.length} товарів. Починаю перевірку...`;
 
-        filterCancelled = false;
         const loader = createLoader();
         activeLoader = loader;
         const checked = [];
@@ -414,6 +445,7 @@
         for (const [card, nutrition] of scannedCards) {
             if (!card.isConnected) {
                 scannedCards.delete(card);
+                cartUrls.delete(card); // a cart item put back later is checked again
                 continue;
             }
             markCard(card, nutrition, evaluate(nutrition, criteria));
@@ -429,11 +461,11 @@
     // Cart items are marked as soon as the cart holds them, without a click: by the applied Criteria,
     // or the saved ones before any Apply on this page.
     const cartUrls = new WeakMap(); // cart item → the product it was marked for
-    const failedCartUrls = new Set(); // not tried again on this page, so a failing product can't loop
+    const failedCartUrls = new Set(); // not tried again until the next Apply, so a failing product can't loop
     let cartLoader = null;
-    let cartChecking = false;
-    let cartBlocked = false; // the store stopped a request: no more cart checks on this page
-    let cartPaused = false; // after "Очистити результати", until the next Apply
+    let cartCheck = null; // the check running now, as a promise
+    let cartFailedInARow = 0;
+    let cartPaused = false; // after "Очистити результати" or too many failures, until the next Apply
 
     function findCartItems() {
         return currentSite.findCartItems(document, key => productLinks.get(key));
@@ -457,41 +489,64 @@
             .filter(({ card, url }) => (cartUrls.get(card) !== url || !card.dataset.silpoVerdict) && !failedCartUrls.has(url));
     }
 
-    async function checkCart() {
-        if (!currentSite.findCartItems || cartChecking || cartBlocked || cartPaused) return;
-        cartChecking = true;
-        try {
-            // Items added while checking are picked up by the next pass; a few passes at most,
-            // in case the site keeps re-rendering the cart
-            for (let pass = 0; pass < 3; pass++) {
-                unmarkStaleCartItems();
-                const pending = pendingCartItems();
-                if (pending.length === 0) return;
-                cartLoader ??= createLoader();
-                for (const { card, url } of pending) {
-                    card.classList.add('silpo-checking');
-                    const result = await fetchNutritionInfo(url, cartLoader);
-                    card.classList.remove('silpo-checking');
-                    if (result.status === 'blocked') {
-                        cartBlocked = true;
+    function checkCart() {
+        cartCheck ??= checkCartItems().finally(() => { cartCheck = null; });
+        return cartCheck;
+    }
+
+    async function checkCartItems() {
+        if (cartPaused) return;
+        // Items added while checking are picked up by the next pass; a few passes at most,
+        // in case the site keeps re-rendering the cart
+        for (let pass = 0; pass < 3; pass++) {
+            unmarkStaleCartItems();
+            const pending = pendingCartItems();
+            if (pending.length === 0) return;
+            cartLoader ??= createLoader();
+            for (const { card, url } of pending) {
+                card.classList.add('silpo-checking');
+                const result = await fetchNutritionInfo(url, cartLoader);
+                card.classList.remove('silpo-checking');
+                // Items already in the cache are still marked
+                if (result.status === 'blocked') continue;
+                if (result.status !== 'ok') {
+                    failedCartUrls.add(url);
+                    if (++cartFailedInARow >= CONFIG.maxFailedInARow) {
+                        cartPaused = true;
                         return;
                     }
-                    if (result.status !== 'ok') {
-                        failedCartUrls.add(url);
-                        continue;
-                    }
-                    // Cleared while loading, or the site re-rendered the item for another product
-                    if (cartPaused) return;
-                    if (!card.isConnected || findCartItems().every(item => item.card !== card || item.url !== url)) continue;
-                    cartCards.add(card);
-                    cartUrls.set(card, url);
-                    scannedCards.set(card, result.nutrition);
-                    markCard(card, result.nutrition, evaluate(result.nutrition, currentCriteria()));
+                    continue;
                 }
+                cartFailedInARow = 0;
+                // Cleared while loading, or the site re-rendered the item for another product
+                if (cartPaused) return;
+                if (!card.isConnected || findCartItems().every(item => item.card !== card || item.url !== url)) continue;
+                cartCards.add(card);
+                cartUrls.set(card, url);
+                scannedCards.set(card, result.nutrition);
+                markCard(card, result.nutrition, evaluate(result.nutrition, currentCriteria()));
             }
-        } finally {
-            cartChecking = false;
         }
+    }
+
+    // Apply on a page with no product cards but with cart items, such as foodboom's checkout
+    async function reportCart(statusEl) {
+        statusEl.textContent = '⏳ Перевіряю товари в кошику...';
+        await Promise.race([checkCart(), new Promise(resolve => { activeLoader = { cancel: resolve }; })]);
+        activeLoader = null;
+        if (filterCancelled) {
+            statusEl.textContent = '⛔ Зупинено.';
+            return;
+        }
+        const items = findCartItems().map(({ card }) => card);
+        const marked = items.filter(card => scannedCards.has(card));
+        const { match, miss, noData } = countCards(marked);
+        const unmarked = items.length - marked.length;
+        const summary = `У кошику підходить: ${match}, не підходить: ${miss}` +
+            (noData > 0 ? `, без даних: ${noData}` : '') + (unmarked > 0 ? `, не вдалося: ${unmarked}` : '');
+        statusEl.textContent = storeLimits.blocked && unmarked > 0
+            ? `🛑 Сайт тимчасово обмежив запити, перевірку зупинено. Спробуйте пізніше. ${summary}`
+            : `✅ Готово! ${summary}`;
     }
 
     // On a store whose cart doesn't link to its products, remembers the links of the products the page
@@ -499,32 +554,38 @@
     function rememberProductLinks() {
         if (!currentSite.findProductKeys) return;
         productLinks.sync();
-        const products = currentSite.findProductKeys(document);
-        const current = currentSite.pageProductKey(document);
-        // Going from one product page to another, the address changes before the photo does, so a photo
-        // whose link is known is not given another one here; only a card, which holds both, can do that
-        if (current && [null, current.url].includes(productLinks.get(current.key))) products.push(current);
-        // Those in the cart count as seen too, so that browsing doesn't push them out
+        const products = [];
+        // Those in the cart count as seen too, so that browsing doesn't push them out. They come first,
+        // so that a card with a newer link for the same product wins.
         currentSite.findCartItems(document, key => {
             const url = productLinks.get(key);
             if (url) products.push({ key, url });
             return url;
         });
+        products.push(...currentSite.findProductKeys(document));
+        const current = currentSite.pageProductKey(document);
+        // Going from one product page to another, the address changes before the photo does, so a photo
+        // whose link is known is not given another one here; only a card, which holds both, can do that
+        if (current && [null, current.url].includes(productLinks.get(current.key))) products.push(current);
         productLinks.add(products);
     }
 
-    // The cart is filled and re-rendered by the page script, so check it after the page changes
-    function watchCart() {
-        if (!currentSite.findCartItems) return;
+    // The cart is filled and re-rendered by the page script, so check it after the page changes,
+    // and the hidden cells too. At most every 300 ms, but not put off by further changes: a Scan
+    // changes the page all the time.
+    function watchPage() {
         const update = () => {
+            fixHiddenCells();
             rememberProductLinks();
-            unmarkStaleCartItems(); // also when checkCart is not checking any more
+            unmarkStaleCartItems(); // also when checkCart is busy or paused
             checkCart();
         };
         let timer = null;
         new MutationObserver(() => {
-            clearTimeout(timer);
-            timer = setTimeout(update, 300);
+            timer ??= setTimeout(() => {
+                timer = null;
+                update();
+            }, 300);
         }).observe(document.body, { childList: true, subtree: true });
         update();
     }
@@ -731,7 +792,12 @@
             appliedCriteria = filterValues;
             // Cards from an earlier Scan follow the new Criteria straight away, not only once reached
             refreshScannedCards();
+            // The user asks again, so the store may be tried again after a bot check or failures
+            storeLimits.allow();
+            filterCancelled = false;
             cartPaused = false;
+            cartFailedInARow = 0;
+            failedCartUrls.clear();
             checkCart();
             try {
                 localStorage.setItem(CONFIG.filterValuesKey, JSON.stringify(filterValues));
@@ -788,7 +854,7 @@
     if (currentSite) {
         setTimeout(() => {
             createFilterPanel();
-            watchCart();
+            watchPage();
         }, 1000);
     } else {
         console.log('БЖВК Filter: Unsupported site');

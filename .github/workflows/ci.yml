@@ -35,7 +35,11 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
       - run: scripts/package.sh
+      - run: scripts/lint-firefox.sh
       # Every file the manifest loads must be in the zip, or the shipped extension breaks
       - name: Check the zips hold every manifest file
         run: |

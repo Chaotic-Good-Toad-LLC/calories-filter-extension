@@ -142,13 +142,13 @@ test('a page that loads with an error status is answered at once with it', async
 
 test('the page loader stops on a bot check in a frame, and fails a 404 without retrying', async () => {
     const document = fakeDocument();
-    const loader = createPageLoader({ fetch: createFrameFetch({ document, isReady, options }), sleep: async () => {} });
+    const create = () => createPageLoader({ fetch: createFrameFetch({ document, isReady, options }), sleep: async () => {} });
 
-    const blocked = loader.load('a');
+    const blocked = create().load('a');
     document.frames[0].show('<html><head><title>Just a moment...</title></head><body></body></html>');
     assert.deepEqual(await blocked, { status: 'blocked' });
 
-    const missing = loader.load('b');
+    const missing = create().load('b');
     document.frames[1].show(BARE, 404);
     document.frames[1].load();
     assert.deepEqual(await missing, { status: 'failed' });

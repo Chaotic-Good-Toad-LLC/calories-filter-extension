@@ -508,7 +508,7 @@ const storedLinks = (...names) => ({
 });
 const pastWatcherDelay = () => new Promise(resolve => setTimeout(resolve, 500));
 
-async function openSilpo(html, { storage, url = 'https://silpo.ua/' } = {}) {
+async function openSilpo(html, { storage, url = 'https://silpo.ua/', onFetch = () => {} } = {}) {
     const loaded = [];
     const window = loadExtension({
         url, storage,
@@ -516,6 +516,8 @@ async function openSilpo(html, { storage, url = 'https://silpo.ua/' } = {}) {
         fetch: async (productUrl) => {
             const name = productUrl.split('/product/')[1];
             loaded.push(name);
+            const answer = await onFetch(name);
+            if (answer instanceof Response) return answer;
             return new Response(silpoProductPage(PRODUCTS[name]));
         },
     });
@@ -602,5 +604,110 @@ test('products in the silpo cart count as seen', async () => {
     const page = await openSilpo('', { storage: storedLinks('lean', 'fatty') });
     page.cart.innerHTML = silpoCartLine('lean');
     await waitFor(() => page.links()[1] === 'https://silpo.ua/product/lean');
+    page.window.close();
+});
+
+// === The stores change the page while the extension works on it ===
+
+const status = (page) => page.window.document.getElementById('silpo-filter-status').textContent;
+const apply = (page) => page.window.document.getElementById('silpo-filter-btn').click();
+
+test('products added next to a hidden only card are not hidden with it', async () => {
+    const page = await openSilpo(silpoListingPage(['fatty'], { wrapped: true }), { storage: { calories_extention_hide_non_matching: 'true' } });
+    apply(page);
+    await waitFor(() => status(page).startsWith('✅'));
+    const hidden = (name) => !!page.window.document.querySelector(`[data-name="${name}"]`).closest('[data-silpo-hidden]');
+    assert.equal(hidden('fatty'), true);
+
+    page.window.document.querySelector('.grid').insertAdjacentHTML('beforeend',
+        '<li class="cell"><article class="product-card" data-name="lean"><a href="/product/lean">lean</a></article></li>');
+    await waitFor(() => !hidden('lean'));
+    assert.equal(hidden('fatty'), true);
+    page.window.close();
+});
+
+test('a card the site puts in a hidden cell is shown', async () => {
+    const page = await openListing(['lean', 'fatty'], { wrapped: true });
+    page.setCheckbox('silpo-hide-non-matching', true);
+    await page.scan();
+    assert.equal(page.card('fatty').hidden, true);
+    page.window.document.querySelector('[data-name="fatty"]').outerHTML =
+        '<article class="product-card" data-name="even"><a href="/product/even">even</a></article>';
+    await waitFor(() => !page.card('even').hidden);
+    page.window.close();
+});
+
+test('a card with a newer link corrects the remembered one while the product is in the cart', async () => {
+    const page = await openSilpo('', {
+        storage: { calories_extention_product_links: JSON.stringify({ [`${PHOTO_IDS.lean} lean`]: 'https://silpo.ua/product/old-lean' }) },
+        onFetch: (name) => name === 'old-lean' ? new Response('', { status: 404 }) : undefined,
+    });
+    page.cart.innerHTML = silpoCartLine('lean');
+    await waitFor(() => page.loaded.includes('old-lean'));
+    page.main.innerHTML = silpoCard('lean');
+    await waitFor(() => page.line('lean').dataset.silpoVerdict === 'green');
+    page.window.close();
+});
+
+test('a product added to the cart during a Scan is marked before the Scan ends', async () => {
+    const page = await openSilpo(Array.from({ length: 15 }, (_, i) => `<article class="product-card"><a href="/product/p${i}">p</a></article>`).join(''),
+        { storage: storedLinks('lean') });
+    apply(page);
+    await waitFor(() => page.loaded.length > 0);
+    page.cart.innerHTML = silpoCartLine('lean');
+    await waitFor(() => page.line('lean').dataset.silpoVerdict);
+    assert.match(status(page), /^⏳/);
+    page.window.close();
+});
+
+test('a bot check in the Scan stops cart requests too, until the next Apply', async () => {
+    let blocked = true;
+    const page = await openSilpo(silpoCard('fatty'), {
+        storage: storedLinks('lean'),
+        onFetch: () => blocked ? new Response('', { status: 403 }) : undefined,
+    });
+    apply(page);
+    await waitFor(() => status(page).startsWith('🛑'));
+    page.cart.innerHTML = silpoCartLine('lean');
+    await pastWatcherDelay();
+    assert.deepEqual(page.loaded, ['fatty']);
+
+    blocked = false;
+    apply(page);
+    await waitFor(() => page.line('lean').dataset.silpoVerdict);
+    page.window.close();
+});
+
+test('a cart item taken out during an Apply and put back gets the new Criteria', async () => {
+    const page = await openSilpo('', { storage: storedLinks('lean') });
+    page.cart.innerHTML = silpoCartLine('lean');
+    await waitFor(() => page.line('lean').dataset.silpoVerdict === 'green');
+    const line = page.line('lean');
+    line.remove();
+    page.window.document.getElementById('silpo-protein-val').value = '50';
+    apply(page);
+    page.cart.append(line);
+    await waitFor(() => line.dataset.silpoVerdict === 'red');
+    page.window.close();
+});
+
+test('Apply on a page with only cart items reports on them', async () => {
+    const page = await openFoodboomCart(['lean', 'fatty', 'unknown']);
+    page.window.document.getElementById('silpo-filter-btn').click();
+    await waitFor(() => status(page).startsWith('✅'));
+    assert.equal(status(page), '✅ Готово! У кошику підходить: 1, не підходить: 1, без даних: 1');
+    page.window.close();
+});
+
+test('the cart check stops after five products in a row fail to load', async () => {
+    const names = ['a', 'b', 'c', 'd', 'e', 'f'];
+    const page = await openSilpo('', {
+        storage: { calories_extention_product_links: JSON.stringify(Object.fromEntries(names.map(n => [`${PHOTO_IDS.lean} ${n}`, `https://silpo.ua/product/${n}`]))) },
+        onFetch: () => new Response('', { status: 404 }),
+    });
+    page.cart.innerHTML = names.map(n => silpoCartLine(n, 'lean')).join('');
+    await waitFor(() => page.loaded.length === 5);
+    await pastWatcherDelay();
+    assert.equal(page.loaded.length, 5);
     page.window.close();
 });
